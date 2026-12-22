@@ -2894,6 +2894,36 @@ fn a_resize_during_planning_keeps_jobs_that_still_fit() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_resize_within_one_automatic_step_keeps_the_running_build() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-running-resize", 6);
+    let mode = crate::prep::Mode::Library;
+    s.note_loupe_edge(3750);
+    s.prep.edge = s.loupe_edge;
+    s.prep.round_up = true;
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
+    step_through(&mut s, &ids, mode);
+    let build = s.preview_build.clone().expect("preparation started");
+    assert!(gate.0.wait_entered(1), "an admitted photo keeps the build running");
+
+    s.note_loupe_edge(3840);
+    s.prep.edge = s.loupe_edge;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(same_build(&s, &build) && !build.cancel.load(Ordering::Relaxed), "both loupe sizes use the same render step");
+
+    s.note_loupe_edge(3900);
+    s.prep.edge = s.loupe_edge;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(build.cancel.load(Ordering::Relaxed), "the larger render step needs a new build");
+    drop(gate);
+    assert!(wait_finished(&build));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// CodeRabbit on #3936: the loupe's size changes while the photos are planned (the standard edge grows from 2048 to
 /// 3000): the plan's jobs are of the old edge, so it is planned again at the new one, and the build it starts makes
 /// previews as big as the loupe now asks for. (The photos here are smaller than either edge, so the plan's edge is
