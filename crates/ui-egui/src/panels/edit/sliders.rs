@@ -4,6 +4,7 @@ use super::{
 };
 use crate::state::{InteractionOwner, SliderInteraction};
 use crate::widgets::{PANEL_LEFT, panel_row, slider_on};
+use craft::behavior::{EditEvent, GestureId};
 use craft::theme::TypeRole;
 
 /// Commit a slider interaction: begin → live updates → end, so a drag is one undo step, and a typed value, a key
@@ -17,18 +18,11 @@ pub fn apply_slider_out(
     mut set: impl FnMut(&mut LightcraftApp, f64) -> Result<Value, String>,
 ) -> bool {
     if out.cancelled {
-        finish_drag(app, spec.id, "develop.cancelInteraction");
+        let _ = finish_drag(app, spec.id, "develop.cancelInteraction");
         return false;
     }
-    if out.drag_started {
-        let Ok(begun) = app.run("develop.beginInteraction", json!({"label": spec.label})) else {
-            return false;
-        };
-        let Some(interaction) = app.session.interaction.as_ref().filter(|i| Some(i.serial) == begun["interaction"].as_u64()) else {
-            return false;
-        };
-        app.ui.dragging_interaction = Some(SliderInteraction { control: spec.id, owner: InteractionOwner::of(interaction) });
-        app.ui.dragging_control = Some(spec.id.to_string());
+    if out.drag_started && begin_drag(app, spec).is_err() {
+        return false;
     }
     if let Some(v) = out.value
         && live_serial(app, spec.id).is_some()
@@ -36,27 +30,43 @@ pub fn apply_slider_out(
         let _ = set(app, v);
     }
     if out.drag_stopped {
-        finish_drag(app, spec.id, "develop.endInteraction");
+        let _ = finish_drag(app, spec.id, "develop.endInteraction");
     }
     out.drag_started && !out.drag_stopped && live_serial(app, spec.id).is_some()
 }
 
 /// Replace or hide a target without cancelling a newer drag of the same slider.
 pub(crate) fn cancel_captured_slider(app: &mut LightcraftApp, drag: &SliderInteraction) {
-    if app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) {
-        finish_drag(app, drag.control, "develop.cancelInteraction");
-    }
+    let _ = finish_captured_drag(app, drag, "develop.cancelInteraction");
 }
 
 pub(crate) fn captured_slider_is_live(app: &LightcraftApp, drag: &SliderInteraction) -> bool {
-    app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) && live_serial(app, drag.control).is_some()
+    captured_serial(app, drag).is_some()
 }
 
 /// A slider that is no longer drawn never sees its release, so the drag it began would stay open: end it, as a
 /// release would, when the control's slider goes away mid-drag (the applied profile was set to Color or deleted
 /// while its Amount was being dragged).
 pub(crate) fn end_hidden_drag(app: &mut LightcraftApp, id: &str) {
-    finish_drag(app, id, "develop.endInteraction");
+    let _ = finish_drag(app, id, "develop.endInteraction");
+}
+
+fn begin_drag(app: &mut LightcraftApp, spec: &ControlSpec) -> Result<(SliderInteraction, PhotoId), String> {
+    let begun = app.run("develop.beginInteraction", json!({"label": spec.label}))?;
+    let interaction = app
+        .session
+        .interaction
+        .as_ref()
+        .filter(|i| Some(i.serial) == begun["interaction"].as_u64())
+        .ok_or_else(|| crate::i18n::tr("The slider interaction is no longer active").to_string())?;
+    let drag = SliderInteraction { control: spec.id, owner: InteractionOwner::of(interaction) };
+    app.ui.dragging_interaction = Some(drag.clone());
+    app.ui.dragging_control = Some(spec.id.to_string());
+    Ok((drag, interaction.photo))
+}
+
+fn captured_serial(app: &LightcraftApp, drag: &SliderInteraction) -> Option<u64> {
+    if app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) { live_serial(app, drag.control) } else { None }
 }
 
 fn live_serial(app: &LightcraftApp, id: &str) -> Option<u64> {
@@ -66,17 +76,99 @@ fn live_serial(app: &LightcraftApp, id: &str) -> Option<u64> {
 }
 
 /// Retire this control's shared drag even when the engine interaction has ended or been replaced.
-fn finish_drag(app: &mut LightcraftApp, id: &str, command: &str) {
+fn finish_drag(app: &mut LightcraftApp, id: &str, command: &str) -> Result<(), String> {
     if !app.ui.dragging_interaction.as_ref().is_some_and(|drag| drag.control == id) {
-        return;
+        return Ok(());
     }
-    if let Some(serial) = live_serial(app, id) {
-        let _ = app.run(command, json!({"interaction": serial}));
-    }
-    if app.ui.dragging_control.as_deref() == Some(id) {
+    let result = match live_serial(app, id) {
+        Some(serial) => app.run(command, json!({"interaction": serial})).map(|_| ()),
+        None => Ok(()),
+    };
+    // The histogram can take over a Light control and publish the same display marker.
+    let histogram_owns = matches!(
+        &app.gesture,
+        Some(crate::panels::detail::Gesture::HistogramDrag { control, owner, .. })
+            if *control == id && owner.0 == app.session.library_generation() && app.session.interaction_serial() == Some(owner.1)
+    );
+    if app.ui.dragging_control.as_deref() == Some(id) && !histogram_owns {
         app.ui.dragging_control = None;
     }
     app.ui.dragging_interaction = None;
+    result
+}
+
+fn finish_captured_drag(app: &mut LightcraftApp, drag: &SliderInteraction, command: &str) -> Result<(), String> {
+    if app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) { finish_drag(app, drag.control, command) } else { Ok(()) }
+}
+
+/// An SDK gesture must still own the original photo and engine interaction when later events arrive.
+#[derive(Clone)]
+pub(super) struct SdkSliderDrag {
+    gesture: GestureId,
+    photo: PhotoId,
+    drag: SliderInteraction,
+}
+
+impl SdkSliderDrag {
+    fn serial(&self, app: &LightcraftApp) -> Option<u64> {
+        if app.session.active() == Some(self.photo) { captured_serial(app, &self.drag) } else { None }
+    }
+
+    pub(super) fn is_live(&self, app: &LightcraftApp) -> bool {
+        self.serial(app).is_some()
+    }
+
+    pub(super) fn cancel(&self, app: &mut LightcraftApp) -> Result<(), String> {
+        finish_captured_drag(app, &self.drag, "develop.cancelInteraction")
+    }
+}
+
+pub(super) fn apply_sdk_slider_event(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    key: egui::Id,
+    spec: &ControlSpec,
+    event: &EditEvent<f64>,
+    mut set: impl FnMut(&mut LightcraftApp, f64, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    match event {
+        EditEvent::Begin { id, .. } => {
+            let (drag, photo) = begin_drag(app, spec)?;
+            ctx.data_mut(|data| data.insert_temp(key, SdkSliderDrag { gesture: *id, photo, drag }));
+        }
+        EditEvent::Set { after, .. } => {
+            let (drag, _) = begin_drag(app, spec)?;
+            ctx.data_mut(|data| data.remove::<SdkSliderDrag>(key));
+            if let Some(serial) = captured_serial(app, &drag) {
+                let result = set(app, *after, serial);
+                let ended = finish_captured_drag(app, &drag, "develop.endInteraction");
+                return result.and(ended);
+            }
+        }
+        EditEvent::Update { id, .. } | EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. } => {
+            let Some(active) =
+                ctx.data(|data| data.get_temp::<SdkSliderDrag>(key)).filter(|active| active.gesture == *id && active.drag.control == spec.id)
+            else {
+                return Ok(());
+            };
+            if let Some(serial) = active.serial(app) {
+                match event {
+                    EditEvent::Update { value, .. } => return set(app, *value, serial),
+                    EditEvent::Commit { after, .. } => {
+                        ctx.data_mut(|data| data.remove::<SdkSliderDrag>(key));
+                        let result = set(app, *after, serial);
+                        let ended = finish_captured_drag(app, &active.drag, "develop.endInteraction");
+                        return result.and(ended);
+                    }
+                    _ => {}
+                }
+            }
+            ctx.data_mut(|data| data.remove::<SdkSliderDrag>(key));
+            return active.cancel(app);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, enabled: bool) {
