@@ -2,73 +2,80 @@ use super::{
     Align2, ControlSpec, DevelopSettings, Icon, LightcraftApp, PhotoId, Section, Sense, SliderOut, Tokens, Track, Value, controls, divider, json,
     pos2, section_header, vec2,
 };
-use crate::state::InteractionOwner;
+use crate::state::{InteractionOwner, SliderInteraction};
 use crate::widgets::{PANEL_LEFT, panel_row, slider_on};
 use craft::theme::TypeRole;
 
 /// Commit a slider interaction: begin → live updates → end, so a drag is one undo step, and a typed value, a key
 /// step or a reset (which begin and stop at once) is one too. An abandoned drag cancels the interaction it began,
 /// which restores the settings from before it without an undo step — unless an edit was committed to the photo
-/// during the drag, which stays and is not restored over.
+/// during the drag, which stays and is not restored over. Returns whether this pass began a drag that is still live.
 pub fn apply_slider_out(
     app: &mut LightcraftApp,
     spec: &ControlSpec,
     out: SliderOut,
     mut set: impl FnMut(&mut LightcraftApp, f64) -> Result<Value, String>,
-) {
+) -> bool {
     if out.cancelled {
-        if app.ui.dragging_control.as_deref() == Some(spec.id) {
-            // Cancel only the interaction this drag began. The control's id names the slider, not the engine's
-            // interaction: an automation client can have begun its own in the middle of the drag
-            // (`develop.beginInteraction` ends the drag's), and that one's settings are not the drag's to restore.
-            if owns_live(app) {
-                let _ = app.run("develop.cancelInteraction", json!({}));
-            }
-            release(app);
-        }
-        return;
+        finish_drag(app, spec.id, "develop.cancelInteraction");
+        return false;
     }
     if out.drag_started {
-        let begun = app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok();
+        let Ok(begun) = app.run("develop.beginInteraction", json!({"label": spec.label})) else {
+            return false;
+        };
+        let Some(interaction) = app.session.interaction.as_ref().filter(|i| Some(i.serial) == begun["interaction"].as_u64()) else {
+            return false;
+        };
+        app.ui.dragging_interaction = Some(SliderInteraction { control: spec.id, owner: InteractionOwner::of(interaction) });
         app.ui.dragging_control = Some(spec.id.to_string());
-        // a begin that failed began no interaction this drag may later end or cancel
-        app.ui.dragging_interaction = if begun { app.session.interaction.as_ref().map(InteractionOwner::of) } else { None };
     }
-    if let Some(v) = out.value {
+    if let Some(v) = out.value
+        && live_serial(app, spec.id).is_some()
+    {
         let _ = set(app, v);
     }
     if out.drag_stopped {
-        end_drag(app);
+        finish_drag(app, spec.id, "develop.endInteraction");
+    }
+    out.drag_started && !out.drag_stopped && live_serial(app, spec.id).is_some()
+}
+
+/// Replace or hide a target without cancelling a newer drag of the same slider.
+pub(crate) fn cancel_captured_slider(app: &mut LightcraftApp, drag: &SliderInteraction) {
+    if app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) {
+        finish_drag(app, drag.control, "develop.cancelInteraction");
     }
 }
 
-/// The drag is released: as with a cancel, only its own interaction is ended. One another client began in its
-/// place is that client's to finish.
-fn end_drag(app: &mut LightcraftApp) {
-    if owns_live(app) {
-        let _ = app.run("develop.endInteraction", json!({}));
-    }
-    release(app);
+pub(crate) fn captured_slider_is_live(app: &LightcraftApp, drag: &SliderInteraction) -> bool {
+    app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) && live_serial(app, drag.control).is_some()
 }
 
 /// A slider that is no longer drawn never sees its release, so the drag it began would stay open: end it, as a
 /// release would, when the control's slider goes away mid-drag (the applied profile was set to Color or deleted
 /// while its Amount was being dragged).
 pub(crate) fn end_hidden_drag(app: &mut LightcraftApp, id: &str) {
-    if app.ui.dragging_control.as_deref() == Some(id) {
-        end_drag(app);
+    finish_drag(app, id, "develop.endInteraction");
+}
+
+fn live_serial(app: &LightcraftApp, id: &str) -> Option<u64> {
+    let drag = app.ui.dragging_interaction.as_ref()?;
+    let interaction = app.session.interaction.as_ref()?;
+    (drag.control == id && app.ui.dragging_control.as_deref() == Some(id) && drag.owner.owns(interaction)).then_some(interaction.serial)
+}
+
+/// Retire this control's shared drag even when the engine interaction has ended or been replaced.
+fn finish_drag(app: &mut LightcraftApp, id: &str, command: &str) {
+    if !app.ui.dragging_interaction.as_ref().is_some_and(|drag| drag.control == id) {
+        return;
     }
-}
-
-/// Whether the session's live engine interaction is the one the dragged control's slider began. A drag that
-/// recorded no interaction (`None`) has only its control's id to go on, as before.
-fn owns_live(app: &LightcraftApp) -> bool {
-    app.ui.dragging_interaction.as_ref().is_none_or(|owner| owner.is_live(&app.session))
-}
-
-/// The drag is over: it owns no engine interaction any more.
-fn release(app: &mut LightcraftApp) {
-    app.ui.dragging_control = None;
+    if let Some(serial) = live_serial(app, id) {
+        let _ = app.run(command, json!({"interaction": serial}));
+    }
+    if app.ui.dragging_control.as_deref() == Some(id) {
+        app.ui.dragging_control = None;
+    }
     app.ui.dragging_interaction = None;
 }
 
