@@ -1049,6 +1049,16 @@ impl Session {
                 self.prep.remember(marker);
                 previous
             });
+            // Remember what the pass actually covered. A smaller cached hit can limit this
+            // to the original request even when new renders used the whole step.
+            if wanted
+                && b.failed.load(Ordering::Relaxed) == 0
+                && self.prep_rounds_up()
+                && let Some((_, edge)) = &mut self.prep.started_for
+                && *edge != 0
+            {
+                *edge = marker.edge;
+            }
             self.prep.unfinished = false;
             self.prep.deferred = None;
             self.prep.reset_settle();

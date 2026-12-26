@@ -1042,8 +1042,14 @@ fn a_slightly_wider_loupe_reuses_the_finished_build_after_reopening() {
     // Include a photo wider than either loupe so a source-size cap cannot hide an undersized preview.
     let id = import_wide(&mut s, &root, 120);
     s.loupe_edge = 3000;
+    s.prep.edge = s.loupe_edge;
+    s.prep.round_up = true;
     let b = prepare_view(&mut s, &ids);
     assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    s.loupe_edge = 3060;
+    s.prep.edge = s.loupe_edge;
+    step_through(&mut s, &ids, crate::prep::Mode::Library);
+    assert!(same_build(&s, &b) && !s.prep_planning(), "the finished step still covers the wider loupe before reopening");
     drop(s);
 
     let mut s = reopen(&root);
