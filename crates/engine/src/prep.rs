@@ -1101,8 +1101,8 @@ impl Session {
             let resize_needs_new_build = !covers(edge, self.prep.edge)
                 && (draining || !self.prep_rounds_up() || self.prep.pending.is_none_or(|(_, marker)| marker.edge != self.prep_build_edge()));
             // The default edge can follow the loupe size while the viewport is hidden.
-            let size_changed = resize_needs_new_build
-                || (draining && self.prep.pending.is_some_and(|(_, marker)| !covers(marker.edge, self.prep_standard_edge())));
+            let size_changed =
+                resize_needs_new_build || (draining && self.prep.pending.is_some_and(|(_, marker)| !covers(marker.edge, self.prep_standard_edge())));
             sig != self.view_signature(scope).0 || (size_changed && !build.cancel.load(Ordering::Relaxed))
         }) {
             self.yield_preview_build(build);
